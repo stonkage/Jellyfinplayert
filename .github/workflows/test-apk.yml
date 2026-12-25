@@ -1,8 +1,12 @@
 name: Test APK
 
-# Builds a debug copy of the app ("Wholphin (Debug)") and keeps the APK as a
-# downloadable artifact. The debug app has its own application ID, so it installs
-# alongside a regular Wholphin install instead of replacing it.
+# Builds a debug copy of the app ("Wholphin (Debug)") and publishes it as the
+# "test-build" pre-release, replacing the previous one, so it can be installed
+# on a TV with a fixed direct link (for example in the Downloader app):
+#   https://github.com/<owner>/<repo>/releases/download/test-build/Wholphin-debug-arm64-v8a.apk
+#   https://github.com/<owner>/<repo>/releases/download/test-build/Wholphin-debug-universal.apk
+# The debug app has its own application ID, so it installs alongside a regular
+# Wholphin install instead of replacing it.
 
 on:
   push:
@@ -20,12 +24,13 @@ defaults:
 
 env:
   GRADLE_OPTS: "-Dorg.gradle.jvmargs='-Xmx12g -XX:MaxMetaspaceSize=1024m'"
+  RELEASE_TAG: test-build
 
 jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
     steps:
       - name: Checkout the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -35,12 +40,36 @@ jobs:
         uses: ./.github/actions/setup
       - name: Build debug app
         run: ./gradlew clean assembleDefaultDebug --no-daemon
-      - name: List APKs
-        run: find app/build/outputs/apk -name '*.apk' -print0 | xargs -0 sha256sum
+      - name: Copy APKs to fixed names
+        run: |
+          mkdir -p dist
+          arm64=$(find app/build/outputs/apk -name '*arm64-v8a*.apk' | head -n 1)
+          universal=$(find app/build/outputs/apk -name '*universal*.apk' | head -n 1)
+          if [[ -z "$arm64" || -z "$universal" ]]; then
+            echo "Expected APKs not found:"
+            find app/build/outputs/apk -name '*.apk'
+            exit 1
+          fi
+          cp "$arm64" dist/Wholphin-debug-arm64-v8a.apk
+          cp "$universal" dist/Wholphin-debug-universal.apk
+          sha256sum dist/*.apk
       - name: Upload APKs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wholphin-debug-apk
-          path: app/build/outputs/apk/**/*.apk
+          path: dist/*.apk
           if-no-files-found: error
           retention-days: 30
+      - name: Publish test-build release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete "$RELEASE_TAG" --cleanup-tag -y || true
+          printf 'Debug build of `%s` from commit %s.\n\nInstalls as "Wholphin (Debug)" alongside a regular Wholphin install.\n' \
+            "$GITHUB_REF_NAME" "$GITHUB_SHA" > release_notes.txt
+          gh release create "$RELEASE_TAG" \
+            --prerelease --latest=false \
+            --title "Test build $(git rev-parse --short HEAD)" \
+            --target "$GITHUB_SHA" \
+            -F release_notes.txt \
+            dist/Wholphin-debug-arm64-v8a.apk dist/Wholphin-debug-universal.apk
