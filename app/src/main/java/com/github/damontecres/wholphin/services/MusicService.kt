@@ -320,7 +320,7 @@ class MusicService
                         container = audioFormats,
                     )
                 }
-            Timber.i("url=%s", url)
+            Timber.v("url=%s", url.substringBefore("?"))
             val imageUrl =
                 audio.data.albumId?.let { albumId ->
                     imageUrlService.getItemImageUrl(
