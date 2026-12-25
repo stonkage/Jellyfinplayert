@@ -72,6 +72,7 @@ import org.jellyfin.sdk.model.api.MediaSegmentDto
 import org.jellyfin.sdk.model.api.MediaSegmentDtoQueryResult
 import org.jellyfin.sdk.model.api.MediaSegmentType
 import org.jellyfin.sdk.model.api.MediaStreamType
+import org.jellyfin.sdk.model.api.PlaybackErrorCode
 import org.jellyfin.sdk.model.api.PlaybackInfoResponse
 import org.jellyfin.sdk.model.extensions.inWholeTicks
 import org.jellyfin.sdk.model.extensions.ticks
@@ -905,5 +906,80 @@ class PlaybackViewModelTests {
             } finally {
                 viewModel.segmentJob?.cancel()
             }
+        }
+
+    private fun mockLiveStreamPlayback(
+        liveStreamId: String,
+        errorCode: PlaybackErrorCode? = null,
+        beforeResponse: () -> Unit = {},
+    ) {
+        val liveSource = mediaSource.copy(liveStreamId = liveStreamId)
+        coEvery { mockLibraryApi.getItem(movie.id) } returns successResponse(movie)
+        coEvery { mockMediaInfoApi.getPostedPlaybackInfo(any(), any()) } coAnswers {
+            beforeResponse.invoke()
+            successResponse(
+                PlaybackInfoResponse(
+                    mediaSources = listOf(liveSource),
+                    playSessionId = playSessionId,
+                    errorCode = errorCode,
+                ),
+            )
+        }
+        coEvery { mockMediaInfoApi.closeLiveStream(any()) } returns successResponse(Unit)
+        every {
+            mockVideosApi.getVideoStreamUrl(
+                itemId = movie.id,
+                mediaSourceId = liveSource.id,
+                liveStreamId = liveStreamId,
+                static = true,
+                tag = liveSource.eTag,
+                playSessionId = playSessionId,
+            )
+        } returns videoStreamUrl
+    }
+
+    @Test
+    fun `Error response closes the opened live stream`() =
+        runTest(testDispatcher) {
+            setupPreferences { cinemaMode = false }
+            val liveStreamId = "live-stream-error"
+            mockLiveStreamPlayback(liveStreamId, errorCode = PlaybackErrorCode.NO_COMPATIBLE_STREAM)
+
+            createViewModel(Destination.Playback(movie.id, 0L))
+            testScheduler.advanceUntilIdle()
+
+            coVerify(exactly = 1) { mockMediaInfoApi.closeLiveStream(liveStreamId) }
+            verify(exactly = 0) { mockPlayer.setMediaItem(any<MediaItem>(), any<Long>()) }
+        }
+
+    @Test
+    fun `Release during stream setup closes the opened live stream`() =
+        runTest(testDispatcher) {
+            setupPreferences { cinemaMode = false }
+            val liveStreamId = "live-stream-released"
+            lateinit var viewModel: PlaybackViewModel
+            // Simulate the user leaving playback while the server is still opening the stream
+            mockLiveStreamPlayback(liveStreamId, beforeResponse = { viewModel.release() })
+
+            viewModel = create(Destination.Playback(movie.id, 0L))
+            testScheduler.advanceUntilIdle()
+
+            coVerify(exactly = 1) { mockMediaInfoApi.closeLiveStream(liveStreamId) }
+            verify(exactly = 0) { mockPlayer.setMediaItem(any<MediaItem>(), any<Long>()) }
+        }
+
+    @Test
+    fun `Live stream that starts playing is not closed directly`() =
+        runTest(testDispatcher) {
+            setupPreferences { cinemaMode = false }
+            val liveStreamId = "live-stream-playing"
+            mockLiveStreamPlayback(liveStreamId)
+
+            createViewModel(Destination.Playback(movie.id, 0L))
+            testScheduler.advanceUntilIdle()
+
+            // The playback stopped report closes it instead; closing twice could cut off a shared tuner
+            verify(exactly = 1) { mockPlayer.setMediaItem(any<MediaItem>(), any<Long>()) }
+            coVerify(exactly = 0) { mockMediaInfoApi.closeLiveStream(any()) }
         }
 }
