@@ -44,7 +44,8 @@ jobs:
         run: |
           mkdir -p dist
           arm64=$(find app/build/outputs/apk -name '*arm64-v8a*.apk' | head -n 1)
-          universal=$(find app/build/outputs/apk -name '*universal*.apk' | head -n 1)
+          # The universal APK is the one without an ABI suffix in its name
+          universal=$(find app/build/outputs/apk -name '*.apk' | grep -Ev -- '-(armeabi-v7a|arm64-v8a|x86_64)\.apk$' | head -n 1)
           if [[ -z "$arm64" || -z "$universal" ]]; then
             echo "Expected APKs not found:"
             find app/build/outputs/apk -name '*.apk'
