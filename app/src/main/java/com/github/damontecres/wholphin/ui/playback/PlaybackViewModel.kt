@@ -83,7 +83,10 @@ import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -190,6 +193,17 @@ class PlaybackViewModel
         internal lateinit var currentItem: PlaylistItem
         internal var forceTranscoding: Boolean = false
         private var activityListener: TrackActivityPlaybackListener? = null
+
+        /**
+         * Set once playback is finished with ([release] or the view model being cleared). Any server
+         * response that arrives after this must not start playback, and any live stream it opened
+         * must be closed.
+         */
+        @Volatile
+        private var released = false
+
+        /** Outlives the view model, for cleanup calls that must reach the server after it is cleared */
+        private val cleanupScope = CoroutineScope(SupervisorJob() + WholphinDispatchers.IO)
         private var trackChangeListener: TracksChangedListener? = null
         private val jobs = mutableListOf<Job>()
         private var subscribeJob: Job? = null
@@ -207,6 +221,7 @@ class PlaybackViewModel
             initJob =
                 viewModelScope.launchIO {
                     addCloseable {
+                        released = true
                         screensaverService.keepScreenOn(false)
                         disconnectPlayer()
                     }
@@ -672,21 +687,30 @@ class PlaybackViewModel
                 )
                 _state.update { it.copy(maxBitrate = maxBitrate) }
 
-                val response by
-                    api.mediaInfoApi
-                        .getPostedPlaybackInfo(
+                val backend =
+                    currentPlayer.value?.backend ?: run {
+                        Timber.w("changeStreams called with no player")
+                        return@withContext
+                    }
+                val deviceProfile =
+                    if (backend == PlayerBackend.EXO_PLAYER) {
+                        deviceProfileService.getOrCreateDeviceProfile(
+                            preferences.appPreferences,
+                            serverRepository.currentServer?.serverVersion,
+                        )
+                    } else {
+                        mpvDeviceProfile
+                    }
+
+                // The server opens a live stream (Live TV) as part of this call. Let the call finish
+                // even if playback is cancelled meanwhile, so that any stream it opened can be closed.
+                val playbackInfo =
+                    withContext(NonCancellable) {
+                        api.mediaInfoApi.getPostedPlaybackInfo(
                             itemId,
                             PlaybackInfoDto(
                                 startTimeTicks = null,
-                                deviceProfile =
-                                    if (currentPlayer.value!!.backend == PlayerBackend.EXO_PLAYER) {
-                                        deviceProfileService.getOrCreateDeviceProfile(
-                                            preferences.appPreferences,
-                                            serverRepository.currentServer?.serverVersion,
-                                        )
-                                    } else {
-                                        mpvDeviceProfile
-                                    },
+                                deviceProfile = deviceProfile,
                                 maxAudioChannels = null,
                                 audioStreamIndex = audioIndex,
                                 subtitleStreamIndex = subtitleIndex,
@@ -701,201 +725,224 @@ class PlaybackViewModel
                                 autoOpenLiveStream = true,
                             ),
                         )
-                if (response.errorCode != null) {
-                    Timber.e("Error in PostedPlaybackInfo: %s", response.errorCode)
-                    _state.update { it.copy(loading = LoadingState.Error(response.errorCode?.serialName)) }
-                    return@withContext
-                }
-                val source = response.mediaSources.firstOrNull()
-                source?.let { source ->
-                    val mediaUrl =
-                        if (source.supportsDirectPlay) {
-                            if (source.isRemote && source.path.isNotNullOrBlank()) {
-                                Timber.i("Playback is remote for source: %s", source.id)
-                                source.path
-                            } else {
-                                api.videoApi.getVideoStreamUrl(
-                                    itemId = itemId,
-                                    mediaSourceId = source.id,
-                                    liveStreamId = source.liveStreamId,
-                                    static = true,
-                                    tag = source.eTag,
-                                    playSessionId = response.playSessionId,
-                                )
-                            }
-                        } else if (source.supportsDirectStream) {
-                            source.transcodingUrl?.let(api::createUrl)
-                        } else {
-                            source.transcodingUrl?.let(api::createUrl)
-                        }
-                    if (mediaUrl.isNullOrBlank()) {
-                        _state.update {
-                            it.copy(
-                                loading =
-                                    LoadingState.Error(
-                                        "Unable to get media URL from the server. Do you have permission to view and/or transcode?",
-                                    ),
-                            )
-                        }
+                    }
+                val response by playbackInfo
+                val openedLiveStreamIds = response.mediaSources.mapNotNull { it.liveStreamId }
+                // Every live stream the server opened must end up closed. The one handed to the
+                // activity listener is closed by its playback stopped report; close all others here,
+                // whether this function returns early, throws or is cancelled.
+                var handedOffLiveStreamId: String? = null
+                try {
+                    if (released || !isActive) {
+                        Timber.i("Playback ended before the stream was ready, closing opened live streams")
                         return@withContext
                     }
-                    val transcodeType =
-                        when {
-//                        playerBackend == PlayerBackend.MPV -> PlayMethod.DIRECT_PLAY
-                            source.supportsDirectPlay -> PlayMethod.DIRECT_PLAY
-
-                            source.supportsDirectStream -> PlayMethod.DIRECT_STREAM
-
-                            source.supportsTranscoding -> PlayMethod.TRANSCODE
-
-                            else -> throw Exception("No supported playback method")
-                        }
-                    Timber.i("Playback decision for $itemId: $transcodeType")
-
-                    val externalSubtitleCount = source.externalSubtitlesCount
-
-                    val externalSubtitle =
-                        source.findExternalSubtitle(subtitleIndex)?.let {
-                            Timber.v("Using externally delivered subtitle tracks %s", subtitleIndex)
-                            it.deliveryUrl?.let { deliveryUrl ->
-                                var flags = 0
-                                if (it.isForced) flags = flags.or(C.SELECTION_FLAG_FORCED)
-                                if (it.isDefault) flags = flags.or(C.SELECTION_FLAG_DEFAULT)
-                                MediaItem.SubtitleConfiguration
-                                    .Builder(
-                                        api.createUrl(deliveryUrl).toUri(),
-                                    ).setId("e:${it.index}")
-                                    .setMimeType(subtitleMimeTypes[it.codec])
-                                    .setLanguage(it.language)
-                                    .setLabel(it.title)
-                                    .setSelectionFlags(flags)
-                                    .build()
-                            }
-                        }
-
-                    Timber.v(
-                        "subtitleIndex=$subtitleIndex, externalSubtitleCount=$externalSubtitleCount, externalSubtitle=$externalSubtitle",
-                    )
-
-                    val mediaItem =
-                        MediaItem
-                            .Builder()
-                            .setMediaId(itemId.toString())
-                            .setMediaMetadata(
-                                item.toMediaMetadata(
-                                    imageUrlService.getItemImageUrl(
-                                        item,
-                                        ImageType.PRIMARY,
-                                        useSeriesForPrimary = true,
-                                    ),
-                                ),
-                            ).setUri(mediaUrl.toUri())
-                            .setSubtitleConfigurations(listOfNotNull(externalSubtitle))
-                            .apply {
-                                when (source.container) {
-                                    Codec.Container.HLS -> setMimeType(MimeTypes.APPLICATION_M3U8)
-                                    Codec.Container.DASH -> setMimeType(MimeTypes.APPLICATION_MPD)
-                                }
-                            }.build()
-
-                    val playback =
-                        CurrentPlayback(
-                            item = item,
-                            tracks = listOf(),
-                            backend = currentPlayer.value!!.backend,
-                            playMethod = transcodeType,
-                            playSessionId = response.playSessionId,
-                            liveStreamId = source.liveStreamId,
-                            mediaSourceInfo = source,
-                            audioIndex = audioIndex ?: TrackIndex.DISABLED,
-                            subtitleIndex = subtitleIndex ?: TrackIndex.DISABLED,
-                        )
-
-                    preferences.appPreferences.playbackPreferences.let { prefs ->
-                        source.mediaStreams
-                            ?.firstOrNull { it.type == MediaStreamType.VIDEO }
-                            ?.let { stream ->
-                                refreshRateService.changeRefreshRate(
-                                    stream = stream,
-                                    switchRefreshRate = prefs.refreshRateSwitching,
-                                    switchResolution = prefs.resolutionSwitching,
-                                )
-                            }
+                    if (response.errorCode != null) {
+                        Timber.e("Error in PostedPlaybackInfo: %s", response.errorCode)
+                        _state.update { it.copy(loading = LoadingState.Error(response.errorCode?.serialName)) }
+                        return@withContext
                     }
-                    withContext(WholphinDispatchers.Main) {
-                        // TODO, don't need to release & recreate when switching streams
-                        this@PlaybackViewModel.activityListener?.let {
-                            it.release()
-                            player.removeListener(it)
-                        }
-
-                        val playbackItemState = PlaybackItemState(playback)
-                        val activityListener =
-                            TrackActivityPlaybackListener(
-                                api = api,
-                                player = player,
-                                getState = { playbackItemState },
-                            )
-                        player.addListener(activityListener)
-                        this@PlaybackViewModel.activityListener = activityListener
-
-                        _state.update {
-                            it.copy(
-                                loading = LoadingState.Success,
-                                currentPlayback = playback,
-                            )
-                        }
-                        player.setMediaItem(
-                            mediaItem,
-                            positionMs,
-                        )
-                        val onFailure: () -> Unit = {
-                            if (player is MpvPlayer && externalSubtitle != null) {
-                                // MpvPlayer may change tracks more than once to add external subtitles
-                                trackChangeListener?.let { player.addListener(it) }
-                            } else {
-                                viewModelScope.launchIO {
-                                    changeStreams(
-                                        item = item,
-                                        sourceId = sourceId,
-                                        audioIndex = audioIndex,
-                                        subtitleIndex = subtitleIndex,
-                                        positionMs = positionMs,
-                                        enableDirectPlay = false,
-                                        enableDirectStream = true,
+                    val source = response.mediaSources.firstOrNull()
+                    source?.let { source ->
+                        val mediaUrl =
+                            if (source.supportsDirectPlay) {
+                                if (source.isRemote && source.path.isNotNullOrBlank()) {
+                                    Timber.i("Playback is remote for source: %s", source.id)
+                                    source.path
+                                } else {
+                                    api.videoApi.getVideoStreamUrl(
+                                        itemId = itemId,
+                                        mediaSourceId = source.id,
+                                        liveStreamId = source.liveStreamId,
+                                        static = true,
+                                        tag = source.eTag,
+                                        playSessionId = response.playSessionId,
                                     )
                                 }
-                            }
-                        }
-                        val onTracksChangedListener =
-                            if (transcodeType == PlayMethod.DIRECT_PLAY && (audioIndex != null || subtitleIndex != null)) {
-                                TracksChangedListener(
-                                    player = player,
-                                    audioIndex = audioIndex,
-                                    subtitleIndex = subtitleIndex,
-                                    source = source,
-                                    onFailure = onFailure,
-                                )
-                            } else if (externalSubtitle != null) {
-                                TracksChangedListener(
-                                    player = player,
-                                    audioIndex = null, // Do not manually activate audio
-                                    subtitleIndex = subtitleIndex,
-                                    source = source,
-                                    onFailure = onFailure,
-                                )
+                            } else if (source.supportsDirectStream) {
+                                source.transcodingUrl?.let(api::createUrl)
                             } else {
-                                null
+                                source.transcodingUrl?.let(api::createUrl)
                             }
-                        onTracksChangedListener?.let {
-                            player.addListener(it)
-                            this@PlaybackViewModel.trackChangeListener = it
+                        if (mediaUrl.isNullOrBlank()) {
+                            _state.update {
+                                it.copy(
+                                    loading =
+                                        LoadingState.Error(
+                                            "Unable to get media URL from the server. Do you have permission to view and/or transcode?",
+                                        ),
+                                )
+                            }
+                            return@withContext
                         }
+                        val transcodeType =
+                            when {
+                                //                        playerBackend == PlayerBackend.MPV -> PlayMethod.DIRECT_PLAY
+                                source.supportsDirectPlay -> PlayMethod.DIRECT_PLAY
 
-                        if (subtitleIndex != null) {
-                            viewModelScope.launchIO { loadSubtitleDelay() }
+                                source.supportsDirectStream -> PlayMethod.DIRECT_STREAM
+
+                                source.supportsTranscoding -> PlayMethod.TRANSCODE
+
+                                else -> throw Exception("No supported playback method")
+                            }
+                        Timber.i("Playback decision for $itemId: $transcodeType")
+
+                        val externalSubtitleCount = source.externalSubtitlesCount
+
+                        val externalSubtitle =
+                            source.findExternalSubtitle(subtitleIndex)?.let {
+                                Timber.v("Using externally delivered subtitle tracks %s", subtitleIndex)
+                                it.deliveryUrl?.let { deliveryUrl ->
+                                    var flags = 0
+                                    if (it.isForced) flags = flags.or(C.SELECTION_FLAG_FORCED)
+                                    if (it.isDefault) flags = flags.or(C.SELECTION_FLAG_DEFAULT)
+                                    MediaItem.SubtitleConfiguration
+                                        .Builder(
+                                            api.createUrl(deliveryUrl).toUri(),
+                                        ).setId("e:${it.index}")
+                                        .setMimeType(subtitleMimeTypes[it.codec])
+                                        .setLanguage(it.language)
+                                        .setLabel(it.title)
+                                        .setSelectionFlags(flags)
+                                        .build()
+                                }
+                            }
+
+                        Timber.v(
+                            "subtitleIndex=$subtitleIndex, externalSubtitleCount=$externalSubtitleCount, externalSubtitle=$externalSubtitle",
+                        )
+
+                        val mediaItem =
+                            MediaItem
+                                .Builder()
+                                .setMediaId(itemId.toString())
+                                .setMediaMetadata(
+                                    item.toMediaMetadata(
+                                        imageUrlService.getItemImageUrl(
+                                            item,
+                                            ImageType.PRIMARY,
+                                            useSeriesForPrimary = true,
+                                        ),
+                                    ),
+                                ).setUri(mediaUrl.toUri())
+                                .setSubtitleConfigurations(listOfNotNull(externalSubtitle))
+                                .apply {
+                                    when (source.container) {
+                                        Codec.Container.HLS -> setMimeType(MimeTypes.APPLICATION_M3U8)
+                                        Codec.Container.DASH -> setMimeType(MimeTypes.APPLICATION_MPD)
+                                    }
+                                }.build()
+
+                        val playback =
+                            CurrentPlayback(
+                                item = item,
+                                tracks = listOf(),
+                                backend = backend,
+                                playMethod = transcodeType,
+                                playSessionId = response.playSessionId,
+                                liveStreamId = source.liveStreamId,
+                                mediaSourceInfo = source,
+                                audioIndex = audioIndex ?: TrackIndex.DISABLED,
+                                subtitleIndex = subtitleIndex ?: TrackIndex.DISABLED,
+                            )
+
+                        preferences.appPreferences.playbackPreferences.let { prefs ->
+                            source.mediaStreams
+                                ?.firstOrNull { it.type == MediaStreamType.VIDEO }
+                                ?.let { stream ->
+                                    refreshRateService.changeRefreshRate(
+                                        stream = stream,
+                                        switchRefreshRate = prefs.refreshRateSwitching,
+                                        switchResolution = prefs.resolutionSwitching,
+                                    )
+                                }
+                        }
+                        withContext(WholphinDispatchers.Main + NonCancellable) {
+                            if (released) {
+                                // release() ran while this stream was being set up. release() runs on the
+                                // main thread too, so this check cannot race it.
+                                Timber.i("Playback released during stream setup, closing live stream")
+                                return@withContext
+                            }
+                            // TODO, don't need to release & recreate when switching streams
+                            this@PlaybackViewModel.activityListener?.let {
+                                it.release()
+                                player.removeListener(it)
+                            }
+
+                            val playbackItemState = PlaybackItemState(playback)
+                            val activityListener =
+                                TrackActivityPlaybackListener(
+                                    api = api,
+                                    player = player,
+                                    getState = { playbackItemState },
+                                )
+                            player.addListener(activityListener)
+                            this@PlaybackViewModel.activityListener = activityListener
+                            // From here the listener's stop report closes this live stream
+                            handedOffLiveStreamId = source.liveStreamId
+
+                            _state.update {
+                                it.copy(
+                                    loading = LoadingState.Success,
+                                    currentPlayback = playback,
+                                )
+                            }
+                            player.setMediaItem(
+                                mediaItem,
+                                positionMs,
+                            )
+                            val onFailure: () -> Unit = {
+                                if (player is MpvPlayer && externalSubtitle != null) {
+                                    // MpvPlayer may change tracks more than once to add external subtitles
+                                    trackChangeListener?.let { player.addListener(it) }
+                                } else {
+                                    viewModelScope.launchIO {
+                                        changeStreams(
+                                            item = item,
+                                            sourceId = sourceId,
+                                            audioIndex = audioIndex,
+                                            subtitleIndex = subtitleIndex,
+                                            positionMs = positionMs,
+                                            enableDirectPlay = false,
+                                            enableDirectStream = true,
+                                        )
+                                    }
+                                }
+                            }
+                            val onTracksChangedListener =
+                                if (transcodeType == PlayMethod.DIRECT_PLAY && (audioIndex != null || subtitleIndex != null)) {
+                                    TracksChangedListener(
+                                        player = player,
+                                        audioIndex = audioIndex,
+                                        subtitleIndex = subtitleIndex,
+                                        source = source,
+                                        onFailure = onFailure,
+                                    )
+                                } else if (externalSubtitle != null) {
+                                    TracksChangedListener(
+                                        player = player,
+                                        audioIndex = null, // Do not manually activate audio
+                                        subtitleIndex = subtitleIndex,
+                                        source = source,
+                                        onFailure = onFailure,
+                                    )
+                                } else {
+                                    null
+                                }
+                            onTracksChangedListener?.let {
+                                player.addListener(it)
+                                this@PlaybackViewModel.trackChangeListener = it
+                            }
+
+                            if (subtitleIndex != null) {
+                                viewModelScope.launchIO { loadSubtitleDelay() }
+                            }
                         }
                     }
+                } finally {
+                    closeLiveStreams(openedLiveStreamIds.filter { it != handedOffLiveStreamId })
                 }
             }
 
@@ -1457,8 +1504,33 @@ class PlaybackViewModel
             }
         }
 
+        /**
+         * Ask the server to close live streams that were opened for this playback but will never get
+         * a playback stopped report (which would close them). Only call this for streams that were
+         * never handed to a [TrackActivityPlaybackListener], otherwise a shared tuner stream could be
+         * closed twice and cut off another viewer.
+         *
+         * Runs on [cleanupScope] so it still completes after this view model is cleared.
+         */
+        private fun closeLiveStreams(liveStreamIds: Collection<String>) {
+            if (liveStreamIds.isEmpty()) return
+            cleanupScope.launch {
+                liveStreamIds.forEach { liveStreamId ->
+                    try {
+                        Timber.i("Closing unused live stream %s", liveStreamId)
+                        api.mediaInfoApi.closeLiveStream(liveStreamId)
+                    } catch (ex: CancellationException) {
+                        throw ex
+                    } catch (ex: Exception) {
+                        Timber.w(ex, "Error closing live stream %s", liveStreamId)
+                    }
+                }
+            }
+        }
+
         fun release() {
             Timber.v("release")
+            released = true
             disconnectPlayer()
             activityListener = null
         }

@@ -48,7 +48,7 @@ class CrashReportSender : ReportSender {
                 for ((key, value) in errorContent.toMap()) {
                     obj.put(key, value)
                 }
-                val jsonStr = obj.toString(2)
+                val jsonStr = redactSecrets(obj.toString(2))
                 runBlocking {
                     val filename =
                         api.systemApi
@@ -89,3 +89,20 @@ private fun MostRecentServer.createApi(context: Context): ApiClient? =
             }.createApi(baseUrl = serverUrl, accessToken = accessToken.decrypted)
         api
     }
+
+private val SECRET_PATTERNS =
+    listOf(
+        // MediaBrowser authorization header values: Token="..." (quotes may be JSON-escaped)
+        Regex("""(?i)(Token=\\?")[^"\\]+"""),
+        // Query parameters such as api_key=..., ApiKey=..., access_token=...
+        Regex("""(?i)((?:api_?key|access_?token|token)=)[^&\s"'\\]+"""),
+        // Bearer tokens
+        Regex("""(?i)(Bearer\s+)[A-Za-z0-9._\-]+"""),
+    )
+
+/**
+ * Masks access tokens and API keys in a crash report before it is uploaded to the server's log
+ * folder, which any server administrator can read.
+ */
+internal fun redactSecrets(text: String): String =
+    SECRET_PATTERNS.fold(text) { acc, regex -> regex.replace(acc) { "${it.groupValues[1]}REDACTED" } }

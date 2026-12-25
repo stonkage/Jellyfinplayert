@@ -74,7 +74,6 @@ class WholphinApplication :
         initAcra {
             buildConfigClass = BuildConfig::class.java
             reportFormat = StringFormat.JSON
-            excludeMatchingSharedPreferencesKeys = listOf()
             reportContent =
                 listOf(
                     ReportField.ANDROID_VERSION,
@@ -88,7 +87,7 @@ class WholphinApplication :
                     ReportField.PHONE_MODEL,
                     ReportField.PRODUCT,
                     ReportField.REPORT_ID,
-                    ReportField.SHARED_PREFERENCES,
+                    // SHARED_PREFERENCES is left out: it can hold credentials and server details
                     ReportField.STACK_TRACE,
                     ReportField.USER_COMMENT,
                     ReportField.USER_CRASH_DATE,

@@ -10,6 +10,7 @@ import com.github.damontecres.wholphin.data.ServerRepository
 import com.github.damontecres.wholphin.services.SeerrApi
 import com.github.damontecres.wholphin.util.CoroutineContextApiClientFactory
 import com.github.damontecres.wholphin.util.WholphinDispatchers
+import com.github.damontecres.wholphin.util.isSameOrigin
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -30,7 +31,8 @@ import javax.inject.Qualifier
 import javax.inject.Singleton
 
 /**
- * An [OkHttpClient] that includes the user's access token when making requests
+ * An [OkHttpClient] that includes the user's access token when making requests to the current
+ * Jellyfin server. Requests to any other host are sent without the token.
  */
 @Qualifier
 @Retention(AnnotationRetention.BINARY)
@@ -108,10 +110,17 @@ object AppModule {
         deviceInfo: DeviceInfo,
     ) = okHttpClient
         .newBuilder()
-        .addInterceptor {
-            val request = it.request()
+        .addInterceptor { chain ->
+            val request = chain.request()
+            val current = serverRepository.current.value
+            val token =
+                current
+                    ?.takeIf { isSameOrigin(request.url, it.server.url) }
+                    ?.user
+                    ?.accessToken
+                    ?.decrypted
             val newRequest =
-                serverRepository.current.value?.user?.accessToken?.decrypted?.let { token ->
+                token?.let {
                     request
                         .newBuilder()
                         .addHeader(
@@ -121,11 +130,11 @@ object AppModule {
                                 clientVersion = clientInfo.version,
                                 deviceId = deviceInfo.id,
                                 deviceName = deviceInfo.name,
-                                accessToken = token,
+                                accessToken = it,
                             ),
                         ).build()
                 }
-            it.proceed(newRequest ?: request)
+            chain.proceed(newRequest ?: request)
         }.build()
 
     @Provides

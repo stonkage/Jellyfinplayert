@@ -42,16 +42,22 @@ val isBuildingBundle =
         gradle.startParameter.taskNames.any { it.lowercase().contains("bundle") }
     }
 
+// Copies of the repository without release tags (forks, imports) must still build, so a failing
+// git command falls back to version 0.0.0 instead of failing the build
 val gitTags =
     providers
-        .exec { commandLine("git", "tag", "--list", "v*", "p*") }
-        .standardOutput.asText
-        .get()
+        .exec {
+            commandLine("git", "tag", "--list", "v*", "p*")
+            isIgnoreExitValue = true
+        }.standardOutput.asText
+        .getOrElse("")
 
 val gitDescribe =
     providers
-        .exec { commandLine("git", "describe", "--tags", "--long", "--match=v*") }
-        .standardOutput.asText
+        .exec {
+            commandLine("git", "describe", "--tags", "--long", "--match=v*")
+            isIgnoreExitValue = true
+        }.standardOutput.asText
         .getOrElse("v0.0.0")
 
 kotlin {
